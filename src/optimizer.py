@@ -101,89 +101,112 @@ def _squad_valid(player_ids, elements_by_id):
     return True
 
 
+BENCH_WEIGHT = 0.1  # bench points rarely count, so they're worth ~10% of a starter's
+XI_LIMITS = {1: (1, 1), 2: (3, 5), 3: (2, 5), 4: (1, 3)}  # per-position limits in a starting XI
+
+
 def suggest_transfers(current_squad_ids, bank_units, free_transfers, elements_by_id,
-                       xp_totals, max_transfers_considered=2, hit_cost=4):
+                       per_gw, decay=0.85, max_transfers_considered=2, hit_cost=4):
     """
-    xp_totals: {player_id: decay-weighted expected points over the horizon}
+    per_gw: {player_id: {event_id: expected points}} over the horizon.
 
-    Solves a genuine MILP (via PuLP/CBC) for the best possible 15-man
-    squad, separately for exactly 0, 1 and 2 transfers, then returns
-    ALL of them as distinct scenarios (Hold / Best single move / Best
-    double move) rather than picking one winner, since which is
-    actually worth it often comes down to judgement calls this doesn't
-    model (rotation risk tolerance, how sure you are about a specific
-    player, whether you'd rather bank the free transfer). Restricting
-    the candidate pool to each position's top-scoring players (by
-    xp_totals) keeps the model small and fast, at negligible cost, a
-    player who wouldn't crack the top 30 at their position by expected
-    points is never going to be the optimiser's pick anyway.
+    Scores a squad the way FPL actually scores it: for every gameweek in
+    the horizon, the solver also picks the best valid starting XI and a
+    captain. Starters count in full, the captain counts double, and the
+    bench only counts at BENCH_WEIGHT. Later gameweeks are discounted by
+    `decay`. So a transfer only looks good if it improves players who
+    would actually start, not bench fodder.
 
-    Returns a list of scenario dicts, each with transfers_out,
-    transfers_in, hit_taken, transfers_used, and expected_points_gain
-    (net of any hit), ordered by transfers_used (0, 1, 2).
+    Solved separately for exactly 0, 1, 2 (and 3) transfers and returned
+    as distinct scenarios. Same return shape as before.
     """
+    events = sorted({gw for pts in per_gw.values() for gw in pts})
+    if not events:
+        return []
+    first = events[0]
+    weight = {gw: decay ** (gw - first) for gw in events}
+
+    def xp(pid, gw):
+        return per_gw.get(pid, {}).get(gw, 0.0)
+
+    def horizon_value(pid):
+        return sum(xp(pid, gw) * weight[gw] for gw in events)
+
     current_set = set(current_squad_ids)
-    current_xp = sum(xp_totals.get(pid, 0) for pid in current_squad_ids)
     total_budget = sum(elements_by_id[pid]["now_cost"] for pid in current_squad_ids) + bank_units
 
     candidates_by_pos = {1: [], 2: [], 3: [], 4: []}
     for pid, e in elements_by_id.items():
-        if pid in current_set:
-            continue
-        if e.get("status") in ("u", "n"):  # unavailable / not in the game
+        if pid in current_set or e.get("status") in ("u", "n"):
             continue
         candidates_by_pos[e["element_type"]].append(pid)
-    for pos in candidates_by_pos:
-        candidates_by_pos[pos].sort(key=lambda pid: xp_totals.get(pid, 0), reverse=True)
-
     candidate_pool = set(current_squad_ids)
     for pos, ids in candidates_by_pos.items():
+        ids.sort(key=horizon_value, reverse=True)
         candidate_pool.update(ids[:30])
     candidate_list = list(candidate_pool)
+    pos_of = {pid: elements_by_id[pid]["element_type"] for pid in candidate_list}
 
     scenarios = []
+    hold_value = None
 
     for transfers_used in range(0, max_transfers_considered + 1):
         prob = pulp.LpProblem(f"squad_{transfers_used}_transfers", pulp.LpMaximize)
         pick = {pid: pulp.LpVariable(f"pick_{pid}", cat="Binary") for pid in candidate_list}
+        start = {(pid, gw): pulp.LpVariable(f"start_{pid}_{gw}", cat="Binary")
+                 for pid in candidate_list for gw in events}
+        capt = {(pid, gw): pulp.LpVariable(f"capt_{pid}_{gw}", cat="Binary")
+                for pid in candidate_list for gw in events}
 
-        prob += pulp.lpSum(xp_totals.get(pid, 0) * pick[pid] for pid in candidate_list)
+        prob += pulp.lpSum(
+            weight[gw] * xp(pid, gw) * (
+                BENCH_WEIGHT * pick[pid]
+                + (1 - BENCH_WEIGHT) * start[pid, gw]
+                + capt[pid, gw]
+            )
+            for pid in candidate_list for gw in events
+        )
 
         prob += pulp.lpSum(pick.values()) == SQUAD_SIZE
+        for pos, (count, _) in POSITION_LIMITS.items():
+            prob += pulp.lpSum(pick[pid] for pid in candidate_list if pos_of[pid] == pos) == count
 
-        for pos, (lo, hi) in POSITION_LIMITS.items():
-            ids_this_pos = [pid for pid in candidate_list if elements_by_id[pid]["element_type"] == pos]
-            prob += pulp.lpSum(pick[pid] for pid in ids_this_pos) == lo
-
-        clubs = {elements_by_id[pid]["team"] for pid in candidate_list}
-        for club in clubs:
-            ids_this_club = [pid for pid in candidate_list if elements_by_id[pid]["team"] == club]
-            prob += pulp.lpSum(pick[pid] for pid in ids_this_club) <= MAX_PER_CLUB
+        for club in {elements_by_id[pid]["team"] for pid in candidate_list}:
+            prob += pulp.lpSum(pick[pid] for pid in candidate_list
+                               if elements_by_id[pid]["team"] == club) <= MAX_PER_CLUB
 
         prob += pulp.lpSum(elements_by_id[pid]["now_cost"] * pick[pid] for pid in candidate_list) <= total_budget
-
-        # Exactly `transfers_used` players change: (15 - transfers_used) of
-        # the current squad must be kept.
         prob += pulp.lpSum(pick[pid] for pid in current_squad_ids if pid in pick) == SQUAD_SIZE - transfers_used
 
-        prob.solve(pulp.PULP_CBC_CMD(msg=0))
+        for gw in events:
+            prob += pulp.lpSum(start[pid, gw] for pid in candidate_list) == 11
+            prob += pulp.lpSum(capt[pid, gw] for pid in candidate_list) == 1
+            for pos, (lo, hi) in XI_LIMITS.items():
+                n = pulp.lpSum(start[pid, gw] for pid in candidate_list if pos_of[pid] == pos)
+                prob += n >= lo
+                prob += n <= hi
+            for pid in candidate_list:
+                prob += start[pid, gw] <= pick[pid]
+                prob += capt[pid, gw] <= start[pid, gw]
 
+        prob.solve(pulp.PULP_CBC_CMD(msg=0))
         if pulp.LpStatus[prob.status] != "Optimal":
             continue
 
-        new_squad = [pid for pid in candidate_list if pick[pid].value() == 1]
-        new_xp = sum(xp_totals.get(pid, 0) for pid in new_squad)
+        value = pulp.value(prob.objective)
+        new_squad = [pid for pid in candidate_list if pick[pid].value() > 0.5]
         hit = max(0, transfers_used - free_transfers) * hit_cost
-        net = new_xp - hit
+        net = value - hit
+        if transfers_used == 0:
+            hold_value = value
+        baseline = hold_value if hold_value is not None else value
 
-        outs = [pid for pid in current_squad_ids if pid not in new_squad]
-        ins = [pid for pid in new_squad if pid not in current_squad_ids]
         scenarios.append({
-            "transfers_out": outs,
-            "transfers_in": ins,
+            "transfers_out": [pid for pid in current_squad_ids if pid not in new_squad],
+            "transfers_in": [pid for pid in new_squad if pid not in current_set],
             "hit_taken": hit,
             "transfers_used": transfers_used,
-            "expected_points_gain": round(net - current_xp, 2),
+            "expected_points_gain": round(net - baseline, 2),
             "new_squad_xp": round(net, 2),
         })
 

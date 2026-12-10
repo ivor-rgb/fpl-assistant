@@ -242,7 +242,8 @@ def main():
 
     print("Searching for the best transfer scenarios...")
     transfer_scenarios = optimizer.suggest_transfers(
-        squad_ids, bank, free_transfers, elements_by_id, xp_totals,
+        squad_ids, bank, free_transfers, elements_by_id,
+        {pid: s["per_gw"] for pid, s in scores.items()}, decay=DECAY,
         max_transfers_considered=3, hit_cost=FREE_TRANSFER_HIT_COST,
     )
 
