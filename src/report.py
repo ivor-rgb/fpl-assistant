@@ -64,6 +64,45 @@ def build_markdown_report(context):
         lines.append(f"| {name(pid)} | {gw_scores.get(pid, 0):.1f} |")
     lines.append("")
 
+    plan = context.get("chip_plan")
+    chips_left = context.get("chips_left")
+    if plan and plan["rows"] and (plan["show_tc"] or plan["show_fh"]):
+        lines.append(f"## Chip Planner (up to GW{plan['last_gw']})")
+        if chips_left is not None:
+            lines.append(f"Chips left this half: {', '.join(chips_left) or 'none'}.")
+            lines.append("")
+        header = ["GW", "Best captain"]
+        if plan["show_tc"]:
+            header.append("Triple Captain gain")
+        if plan["show_fh"]:
+            header.append("Free Hit gain")
+        lines.append("| " + " | ".join(header) + " |")
+        lines.append("|" + "---|" * len(header))
+        for r in plan["rows"]:
+            cells = [str(r["gw"]), name(r["captain"])]
+            if plan["show_tc"]:
+                mark = " ⭐" if r["gw"] == plan["tc_gw"] else ""
+                cells.append(f"+{r['tc_gain']:.1f}{mark}")
+            if plan["show_fh"]:
+                mark = " ⭐" if r["gw"] == plan["fh_gw"] else ""
+                cells.append(f"{r['fh_gain']:+.1f}{mark}")
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+        suggestions = []
+        if plan["tc_gw"]:
+            suggestions.append(f"Triple Captain in **GW{plan['tc_gw']}**")
+        if plan["fh_gw"]:
+            suggestions.append(f"Free Hit in **GW{plan['fh_gw']}**")
+        if suggestions:
+            lines.append("Suggested: " + ", ".join(suggestions) + ". Only one chip per gameweek, so the plan never doubles up.")
+            if plan["tc_gw"] == gw:
+                lines.append("")
+                lines.append("**Triple Captain is planned for THIS week.**")
+            if plan["fh_gw"] == gw:
+                lines.append("")
+                lines.append("**Free Hit is planned for THIS week.**")
+        lines.append("")
+
     lines.append("## Chip Watch")
     any_chip_worth_it = False
     for c in chips:
@@ -71,7 +110,7 @@ def build_markdown_report(context):
             any_chip_worth_it = True
             lines.append(f"- **{c['chip']}**: {c['reasoning']}")
     if not any_chip_worth_it:
-        lines.append("Nothing worth playing this week.")
+        lines.append("Nothing else worth playing this week.")
     lines.append("")
 
     for league in context.get("league_snapshots", []):

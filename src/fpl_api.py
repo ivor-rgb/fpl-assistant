@@ -40,6 +40,11 @@ def get_transfers(team_id):
     return _get(f"entry/{team_id}/transfers/")
 
 
+def get_history(team_id):
+    """Season history for a manager, including which chips were played and when."""
+    return _get(f"entry/{team_id}/history/")
+
+
 def get_league_standings(league_id):
     """Classic mini-league standings (first page, top entries)."""
     return _get(f"leagues-classic/{league_id}/standings/")

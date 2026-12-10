@@ -293,3 +293,104 @@ def evaluate_chips(current_squad_ids, elements_by_id, gw_scores, xp_totals,
     })
 
     return results
+
+
+# ---------------------------------------------------------------------------
+# Chip planner
+# ---------------------------------------------------------------------------
+CHIP_NAMES = {"wildcard": "Wildcard", "freehit": "Free Hit", "bboost": "Bench Boost", "3xc": "Triple Captain"}
+FIRST_HALF_LAST_GW = 19
+
+
+def available_chips(chip_history, next_event_id):
+    """
+    chip_history: the "chips" list from entry/{id}/history/, e.g.
+    [{"name": "bboost", "event": 3}, ...]. FPL gives one set of chips for
+    GW1-19 and a fresh set for GW20-38. Returns the display names of the
+    chips still available in the current half.
+    """
+    first_half = next_event_id <= FIRST_HALF_LAST_GW
+    used = {c["name"] for c in chip_history
+            if (c["event"] <= FIRST_HALF_LAST_GW) == first_half}
+    return [label for key, label in CHIP_NAMES.items() if key not in used]
+
+
+def _best_free_hit_xi(elements_by_id, gw_scores, budget_units, pool_per_pos=40):
+    """Best possible XI (plus captain) for ONE gameweek with an unlimited rebuild."""
+    by_pos = {1: [], 2: [], 3: [], 4: []}
+    for pid, e in elements_by_id.items():
+        if e.get("status") in ("u", "n"):
+            continue
+        by_pos[e["element_type"]].append(pid)
+    pool = []
+    for ids in by_pos.values():
+        ids.sort(key=lambda pid: gw_scores.get(pid, 0), reverse=True)
+        # Keep the top scorers plus the cheapest few so the budget always solves.
+        cheapest = sorted(ids, key=lambda pid: elements_by_id[pid]["now_cost"])[:6]
+        pool.extend(set(ids[:pool_per_pos]) | set(cheapest))
+    pos_of = {pid: elements_by_id[pid]["element_type"] for pid in pool}
+
+    prob = pulp.LpProblem("free_hit", pulp.LpMaximize)
+    pick = {pid: pulp.LpVariable(f"p_{pid}", cat="Binary") for pid in pool}
+    start = {pid: pulp.LpVariable(f"s_{pid}", cat="Binary") for pid in pool}
+    capt = {pid: pulp.LpVariable(f"c_{pid}", cat="Binary") for pid in pool}
+    prob += pulp.lpSum(gw_scores.get(pid, 0) * (start[pid] + capt[pid]) for pid in pool)
+    prob += pulp.lpSum(pick.values()) == SQUAD_SIZE
+    for pos, (count, _) in POSITION_LIMITS.items():
+        prob += pulp.lpSum(pick[pid] for pid in pool if pos_of[pid] == pos) == count
+    for club in {elements_by_id[pid]["team"] for pid in pool}:
+        prob += pulp.lpSum(pick[pid] for pid in pool if elements_by_id[pid]["team"] == club) <= MAX_PER_CLUB
+    prob += pulp.lpSum(elements_by_id[pid]["now_cost"] * pick[pid] for pid in pool) <= budget_units
+    prob += pulp.lpSum(start.values()) == 11
+    prob += pulp.lpSum(capt.values()) == 1
+    for pos, (lo, hi) in XI_LIMITS.items():
+        n = pulp.lpSum(start[pid] for pid in pool if pos_of[pid] == pos)
+        prob += n >= lo
+        prob += n <= hi
+    for pid in pool:
+        prob += start[pid] <= pick[pid]
+        prob += capt[pid] <= start[pid]
+    prob.solve(pulp.PULP_CBC_CMD(msg=0))
+    if pulp.LpStatus[prob.status] != "Optimal":
+        return None
+    return pulp.value(prob.objective)
+
+
+def plan_chips(squad_ids, elements_by_id, per_gw, bank_units, chips_left, next_event_id):
+    """
+    For every remaining gameweek in this half of the season (within the
+    projection horizon), works out:
+      - Triple Captain value: the extra points from tripling your best
+        captain instead of doubling (= that captain's expected points)
+      - Free Hit value: best possible one-week XI minus your own XI
+    Then suggests which week to play each chip, never both in one week.
+    """
+    last_gw = FIRST_HALF_LAST_GW if next_event_id <= FIRST_HALF_LAST_GW else 38
+    events = sorted({gw for pts in per_gw.values() for gw in pts if next_event_id <= gw <= last_gw})
+    budget = sum(elements_by_id[pid]["now_cost"] for pid in squad_ids) + bank_units
+    want_tc = "Triple Captain" in chips_left
+    want_fh = "Free Hit" in chips_left
+
+    rows = []
+    for gw in events:
+        scores = {pid: pts.get(gw, 0.0) for pid, pts in per_gw.items()}
+        xi = best_starting_xi(squad_ids, elements_by_id, scores)
+        row = {"gw": gw, "captain": xi["captain"], "tc_gain": round(scores.get(xi["captain"], 0), 2)}
+        if want_fh:
+            fh = _best_free_hit_xi(elements_by_id, scores, budget)
+            row["fh_gain"] = round(fh - xi["expected_points"], 2) if fh is not None else 0.0
+        rows.append(row)
+
+    plan = {"rows": rows, "last_gw": last_gw, "tc_gw": None, "fh_gw": None,
+            "show_tc": want_tc, "show_fh": want_fh}
+    if not rows:
+        return plan
+    if want_tc and want_fh and len(rows) > 1:
+        best = max(((a, b) for a in rows for b in rows if a["gw"] != b["gw"]),
+                   key=lambda ab: ab[0]["tc_gain"] + ab[1]["fh_gain"])
+        plan["tc_gw"], plan["fh_gw"] = best[0]["gw"], best[1]["gw"]
+    elif want_tc:
+        plan["tc_gw"] = max(rows, key=lambda r: r["tc_gain"])["gw"]
+    elif want_fh:
+        plan["fh_gw"] = max(rows, key=lambda r: r["fh_gain"])["gw"]
+    return plan

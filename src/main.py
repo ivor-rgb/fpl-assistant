@@ -247,6 +247,20 @@ def main():
         max_transfers_considered=3, hit_cost=FREE_TRANSFER_HIT_COST,
     )
 
+    print("Checking which chips you have left...")
+    try:
+        chip_history = fpl_api.get_history(team_id).get("chips", [])
+    except Exception as exc:
+        print(f"  [warn] couldn't fetch chip history: {exc}")
+        chip_history = []
+    chips_left = optimizer.available_chips(chip_history, next_event["id"])
+
+    print("Planning chips for the rest of this half...")
+    chip_plan = optimizer.plan_chips(
+        squad_ids, elements_by_id, {pid: s["per_gw"] for pid, s in scores.items()},
+        bank, chips_left, next_event["id"],
+    )
+
     print("Evaluating chips...")
     blank_gw_ids = set()  # left empty for now; a future improvement is
     # detecting fixture-less teams for the upcoming gameweek specifically.
@@ -254,6 +268,10 @@ def main():
         squad_ids, elements_by_id, gw_scores, xp_totals, bank, free_transfers,
         blank_gw_player_ids=blank_gw_ids,
     )
+    # Only report chips you still have; Triple Captain and Free Hit timing
+    # now come from the chip planner instead of a fixed threshold.
+    chips = [c for c in chips if c["chip"] in chips_left
+             and c["chip"] not in ("Triple Captain", "Free Hit")]
 
     print("Fetching mini-league standings...")
     league_snapshots = []
@@ -281,6 +299,8 @@ def main():
         "starting_xi": xi,
         "gw_scores": gw_scores,
         "chips": chips,
+        "chip_plan": chip_plan,
+        "chips_left": chips_left,
         "league_snapshots": league_snapshots,
     }
     html = report.build_markdown_report(context)
